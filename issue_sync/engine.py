@@ -32,11 +32,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_POLL_INTERVAL = 60.0
 MIN_BACKOFF = 1.0
 # Kanban statuses a user may map to tracker states via ``state_map``.
-MAPPABLE_STATUSES = frozenset({"ready", "running", "blocked", "review", "done"})
+# ``todo`` is dependency-gated work: exposing it separately keeps waiting tasks
+# out of both the active and human-blocked tracker columns.
+MAPPABLE_STATUSES = frozenset({"todo", "ready", "running", "blocked", "review", "done"})
 # Cards in these statuses count toward ``max_active``.
 ACTIVE_STATUSES = frozenset({"todo", "ready", "running", "review", "scheduled"})
 WOULD_ADMIT = "would-admit"
-
 
 
 def _poll_interval(value: Any) -> float:

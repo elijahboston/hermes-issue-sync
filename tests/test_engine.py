@@ -400,9 +400,17 @@ def test_bad_filter_and_state_map_are_ignored():
     assert env.engine.push_outbound() == 0
 
 
-def test_state_map_drops_unknown_statuses_and_blank_targets():
-    env = Env(state_map={"running": "Doing", "todo": "Todo", "review": "", "done": 3})
-    assert env.engine.state_map == {"running": "Doing"}
+def test_state_map_accepts_dependency_todo_and_drops_unknown_or_blank_targets():
+    env = Env(state_map={"running": "Doing", "todo": "Upcoming", "scheduled": "Scheduled", "review": "", "done": 3})
+    assert env.engine.state_map == {"running": "Doing", "todo": "Upcoming"}
+
+
+def test_dependency_todo_moves_to_upcoming(env):
+    env.engine.state_map["todo"] = "Upcoming"
+    linked(env, "FAKE-1", status="todo")
+
+    assert env.engine.push_outbound() == 1
+    assert env.calls("move_issue") == [("move_issue", "FAKE-1", "Upcoming")]
 
 
 def test_inbound_skips_closed_issues():
