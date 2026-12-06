@@ -142,6 +142,8 @@ class FakeKanban:
 
     def __init__(self) -> None:
         self.cards: dict[str, dict[str, Any]] = {}
+        self.parents: dict[str, list[str]] = {}
+        self.children: dict[str, list[str]] = {}
         self.calls: list[tuple[Any, ...]] = []
         self.summaries: dict[str, str | None] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
@@ -158,11 +160,22 @@ class FakeKanban:
         task_id = f"t_{next(self._seq):08x}"
         self.cards[task_id] = {"id": task_id, "title": title, "body": body, "assignee": assignee,
                                "status": status, "result": None, "completed_at": None}
+        self.parents[task_id] = []
+        self.children[task_id] = []
         self.summaries[task_id] = summary
         self.comments[task_id] = []
         if idempotency_key:
             self.idempotency_keys[task_id] = idempotency_key
         return task_id
+
+    def link_tasks(self, parent_id: str, child_id: str) -> None:
+        """Connect fake cards the same way ``hermes kanban link`` does."""
+        self._card(parent_id)
+        self._card(child_id)
+        if child_id not in self.children[parent_id]:
+            self.children[parent_id].append(child_id)
+        if parent_id not in self.parents[child_id]:
+            self.parents[child_id].append(parent_id)
 
     def set_status(self, task_id: str, status: str) -> None:
         self._card(task_id)["status"] = status
@@ -210,7 +223,8 @@ class FakeKanban:
         self._maybe_fail("show_card")
         card = self._card(task_id)
         return {"task": copy.deepcopy(card), "latest_summary": self.summaries.get(task_id),
-                "parents": [], "children": [], "comments": copy.deepcopy(self.comments[task_id]),
+                "parents": list(self.parents.get(task_id, [])), "children": list(self.children.get(task_id, [])),
+                "comments": copy.deepcopy(self.comments[task_id]),
                 "events": copy.deepcopy(self.events.get(task_id, [])), "runs": []}
 
     def create_card(self, title: str, body: str, *, idempotency_key: str, assignee: str | None = None,

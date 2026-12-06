@@ -31,12 +31,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL = 60.0
 MIN_BACKOFF = 1.0
+MAX_DESCENDANT_CARDS = 100
 # Kanban statuses a user may map to tracker states via ``state_map``.
-MAPPABLE_STATUSES = frozenset({"ready", "running", "blocked", "review", "done"})
+# ``todo`` is dependency-gated work: exposing it separately keeps waiting tasks
+# out of both the active and human-blocked tracker columns.
+MAPPABLE_STATUSES = frozenset({"todo", "ready", "running", "blocked", "review", "done"})
 # Cards in these statuses count toward ``max_active``.
 ACTIVE_STATUSES = frozenset({"todo", "ready", "running", "review", "scheduled"})
 WOULD_ADMIT = "would-admit"
-
 
 
 def _poll_interval(value: Any) -> float:
@@ -372,14 +374,15 @@ class SyncEngine:
         return decisions
 
     def _inbound_candidates(
-        self, cards: Iterable[Mapping[str, Any]],
+        self, cards: Iterable[Mapping[str, Any]], issues: Iterable[Issue] | None = None,
     ) -> tuple[list[tuple[Issue, str]], list[Issue], int | None]:
         cards = list(cards)
         linked = {link.key for link in map(link_from_card, cards) if self.owns(link)}
         active = self._owned_active(cards)
         early: list[tuple[Issue, str]] = []
         candidates: list[Issue] = []
-        for issue in self.adapter.fetch_issues(self.filter):
+        fetched = list(issues) if issues is not None else self.adapter.fetch_issues(self.filter)
+        for issue in fetched:
             reason = self._skip_reason(issue, linked)
             if reason is not None:
                 early.append((issue, reason))
@@ -411,8 +414,44 @@ class SyncEngine:
         return None
 
     def _poll_inbound(self, cards: Iterable[Mapping[str, Any]]) -> int:
-        early, candidates, remaining = self._inbound_candidates(cards)
+        cards = list(cards)
+        issues = self.adapter.fetch_issues(self.filter)
+        matches_by_key: dict[str, list[tuple[Mapping[str, Any], Link]]] = {}
+        for card in cards:
+            link = link_from_card(card)
+            if self.owns(link) and link is not None:
+                matches_by_key.setdefault(link.key, []).append((card, link))
+
+        ambiguous: set[str] = set()
+        for issue in issues:
+            matches = matches_by_key.get(issue.key, [])
+            if len(matches) > 1:
+                ambiguous.add(issue.key)
+                logger.warning("issue-sync: not adopting %s: %d cards have its issue-sync marker",
+                               issue.key, len(matches))
+                continue
+            if len(matches) != 1:
+                continue
+            card, link = matches[0]
+            card_id = card.get("id")
+            if not isinstance(card_id, str) or not card_id:
+                continue
+            entry = self.state.link(link.id)
+            fields: dict[str, Any] = {}
+            if entry.get("card_id") != card_id:
+                fields["card_id"] = card_id
+            if not entry.get("last_pushed_state"):
+                fields["last_pushed_state"] = issue.state
+                fields["last_pushed_state_type"] = issue.state_type or None
+            if "last_error" not in entry:
+                fields["last_error"] = None
+            if fields:
+                self.state.update_link(link.id, **fields)
+
+        early, candidates, remaining = self._inbound_candidates(cards, issues)
         skips = {issue.key: reason for issue, reason in early}
+        for key in ambiguous:
+            skips[key] = "ambiguous-cards"
         created = 0
         for issue in candidates:
             if remaining is not None and created >= remaining:
@@ -516,7 +555,10 @@ class SyncEngine:
             if task_id is None:
                 return self._push_outbound(self.kanban.list_cards())
             show = self.kanban.show_card(task_id)
-            moved = self._push_card(show["task"], show)
+            task = show["task"]
+            task_id = task.get("id")
+            cache = {str(task_id): show} if task_id else {}
+            moved = self._push_card(task, show, show_cache=cache)
             if show["task"].get("status") == "blocked":
                 self._sync_block_card(show["task"], show)
             return moved
@@ -524,9 +566,19 @@ class SyncEngine:
             self._lock.release()
 
     def _push_outbound(self, cards: Iterable[Mapping[str, Any]]) -> int:
-        return sum(self._push_card(card) for card in cards)
+        cards = list(cards)
+        cards_by_id = {
+            str(card["id"]): card for card in cards
+            if isinstance(card.get("id"), str) and card.get("id")
+        }
+        show_cache: dict[str, Mapping[str, Any]] = {}
+        return sum(self._push_card(card, cards_by_id=cards_by_id, show_cache=show_cache) for card in cards)
 
-    def _push_card(self, card: Mapping[str, Any], show: Mapping[str, Any] | None = None) -> int:
+    def _push_card(
+        self, card: Mapping[str, Any], show: Mapping[str, Any] | None = None, *,
+        cards_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+        show_cache: dict[str, Mapping[str, Any]] | None = None,
+    ) -> int:
         link = link_from_card(card)
         if link is None or not self.owns(link):
             return 0
@@ -547,7 +599,13 @@ class SyncEngine:
                 self.state.update_link(link.id, card_id=card.get("id"), last_error=_error_text(exc))
                 logger.warning("issue-sync: landing failed for %s: %s", link.id, _error_text(exc))
                 return 0
-        target = self.state_map.get(status) if isinstance(status, str) else None
+        try:
+            effective_status = self._effective_status(card, show, cards_by_id or {}, show_cache)
+        except Exception as exc:
+            self.state.update_link(link.id, card_id=card.get("id"), last_error=_error_text(exc))
+            logger.warning("issue-sync: could not inspect descendants for %s: %s", link.id, _error_text(exc))
+            return 0
+        target = self.state_map.get(effective_status) if isinstance(effective_status, str) else None
         if target is None:
             return 0
         card_id = card.get("id")
@@ -579,6 +637,85 @@ class SyncEngine:
         if last_error:
             logger.warning("issue-sync: outbound sync failed for %s: %s", link.id, last_error)
         return moved
+
+    @staticmethod
+    def _child_ids(show: Mapping[str, Any]) -> list[str]:
+        children = show.get("children")
+        if not isinstance(children, (list, tuple)):
+            return []
+        ids: list[str] = []
+        for child in children:
+            child_id = child if isinstance(child, str) else None
+            if isinstance(child, Mapping):
+                value = child.get("id") or child.get("task_id")
+                child_id = value if isinstance(value, str) else None
+            if child_id and child_id not in ids:
+                ids.append(child_id)
+                if len(ids) > MAX_DESCENDANT_CARDS:
+                    break
+        return ids
+
+    def _effective_status(
+        self, card: Mapping[str, Any], root_show: Mapping[str, Any] | None,
+        cards_by_id: Mapping[str, Mapping[str, Any]],
+        show_cache: dict[str, Mapping[str, Any]] | None,
+    ) -> str | None:
+        """Use descendant activity for roots, but never inherit completion or human blocking."""
+        status = card.get("status")
+        if not isinstance(status, str) or status in {"done", "blocked", "running"}:
+            return status if isinstance(status, str) else None
+        if status not in {"todo", "ready", "review"}:
+            return status
+        if not self.state_map.get("running") and not self.state_map.get("review"):
+            return status
+
+        cache = show_cache if show_cache is not None else {}
+        root_id = card.get("id")
+        if not isinstance(root_id, str) or not root_id:
+            return status
+        if root_show is not None:
+            cache[root_id] = root_show
+        show = cache.get(root_id)
+        if show is None:
+            show = self.kanban.show_card(root_id)
+            cache[root_id] = show
+
+        pending = self._child_ids(show)
+        visited = {root_id}
+        examined = 0
+        review_seen = False
+        cursor = 0
+        while cursor < len(pending):
+            child_id = pending[cursor]
+            cursor += 1
+            if child_id in visited:
+                continue
+            visited.add(child_id)
+            examined += 1
+            if examined > MAX_DESCENDANT_CARDS:
+                raise RuntimeError(f"descendant graph exceeds {MAX_DESCENDANT_CARDS} cards")
+
+            listed = cards_by_id.get(child_id)
+            child_status = listed.get("status") if listed is not None else None
+            if child_status == "running":
+                return "running"
+            if child_status == "review":
+                review_seen = True
+
+            child_show = cache.get(child_id)
+            if child_show is None:
+                child_show = self.kanban.show_card(child_id)
+                cache[child_id] = child_show
+            task = child_show.get("task")
+            if isinstance(task, Mapping):
+                child_status = task.get("status")
+                if child_status == "running":
+                    return "running"
+                if child_status == "review":
+                    review_seen = True
+            pending.extend(self._child_ids(child_show))
+
+        return "review" if review_seen else status
 
     def _post_done_summary(self, link: Link, card_id: Any, show: Mapping[str, Any] | None) -> None:
         if show is None:
