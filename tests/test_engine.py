@@ -5,7 +5,7 @@ import pytest
 from issue_sync.signature import sign
 from issue_sync.adapters.base import AdapterError, RateLimited, TransitionNotAllowed
 from issue_sync.adapters.fake import FakeAdapter
-from issue_sync.engine import SyncEngine
+from issue_sync.engine import MAX_DESCENDANT_CARDS, SyncEngine
 from issue_sync.kanban import FakeKanban, KanbanError
 from issue_sync.links import Link, card_body, card_title, done_note, link_from_card
 from issue_sync.state import MemoryStore, SyncState
@@ -106,6 +106,37 @@ def test_existing_marked_card_is_not_duplicated(env, status):
     assert env.engine.poll_inbound() == 0
     assert env.kanban_calls("create_card") == []
     assert env.kanban_calls("list_cards") == [("list_cards", None, True)]
+
+
+def test_inbound_adopts_an_existing_marked_card_into_empty_state():
+    env = Env(adapter=FakeAdapter(name="linear"))
+    issue = env.adapter.add_issue("40K-73", "Root issue", state="Upcoming")
+    card_id = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""),
+    )
+
+    assert env.engine.poll_inbound() == 0
+
+    assert env.state.link("linear:40K-73") == {
+        "card_id": card_id,
+        "last_pushed_state": "Upcoming",
+        "last_pushed_state_type": None,
+        "last_error": None,
+    }
+    assert env.kanban_calls("create_card") == []
+
+
+def test_inbound_fails_closed_when_multiple_cards_have_the_same_marker():
+    env = Env(adapter=FakeAdapter(name="linear"))
+    issue = env.adapter.add_issue("40K-74", "Duplicate marker", state="Upcoming")
+    for _ in range(2):
+        env.kanban.add_card(card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""))
+
+    assert env.engine.poll_inbound() == 0
+
+    assert env.kanban_calls("create_card") == []
+    assert env.state.link("linear:40K-74") == {}
+    assert env.engine.last_skips["40K-74"] == "ambiguous-cards"
 
 
 def test_card_linked_to_another_tracker_does_not_count(env):
@@ -411,6 +442,142 @@ def test_dependency_todo_moves_to_upcoming(env):
 
     assert env.engine.push_outbound() == 1
     assert env.calls("move_issue") == [("move_issue", "FAKE-1", "Upcoming")]
+
+
+@pytest.mark.parametrize(
+    ("root_key", "descendant_status", "expected_state"),
+    [("40K-73", "running", "In Progress"), ("40K-74", "review", "In Review")],
+)
+def test_linear_root_inherits_active_descendant_state(root_key, descendant_status, expected_state):
+    env = Env(
+        adapter=FakeAdapter(name="linear"),
+        state_map={**STATE_MAP, "todo": "Upcoming", "blocked": "Blocked"},
+    )
+    issue = env.adapter.add_issue(root_key, "Epic root", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(root_key, issue.title), card_body("linear", root_key, issue.url, ""), status="todo",
+    )
+    child = env.kanban.add_card("Implementation", status="ready")
+    grandchild = env.kanban.add_card("Implementation detail", status=descendant_status)
+    env.kanban.link_tasks(root, child)
+    env.kanban.link_tasks(child, grandchild)
+
+    assert env.engine.push_outbound() == 1
+
+    assert env.calls("move_issue") == [("move_issue", root_key, expected_state)]
+
+
+def test_running_descendant_wins_over_review_for_root_mapping():
+    env = Env(
+        adapter=FakeAdapter(name="linear"),
+        state_map={**STATE_MAP, "todo": "Upcoming"},
+    )
+    issue = env.adapter.add_issue("40K-73", "Root with mixed activity", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""), status="todo",
+    )
+    review = env.kanban.add_card("In review", status="review")
+    running = env.kanban.add_card("Still running", status="running")
+    env.kanban.link_tasks(root, review)
+    env.kanban.link_tasks(root, running)
+
+    assert env.engine.push_outbound() == 1
+    assert env.calls("move_issue") == [("move_issue", "40K-73", "In Progress")]
+
+
+def test_direct_outbound_push_uses_descendant_activity():
+    env = Env(
+        adapter=FakeAdapter(name="linear"),
+        state_map={**STATE_MAP, "todo": "Upcoming"},
+    )
+    issue = env.adapter.add_issue("40K-74", "Root issue", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""), status="todo",
+    )
+    child = env.kanban.add_card("Implementation", status="running")
+    env.kanban.link_tasks(root, child)
+
+    assert env.engine.push_outbound(root) == 1
+    assert env.calls("move_issue") == [("move_issue", "40K-74", "In Progress")]
+    assert env.kanban_calls("show_card") == [("show_card", root), ("show_card", child)]
+
+
+def test_dependency_gated_root_without_active_descendants_stays_upcoming():
+    env = Env(adapter=FakeAdapter(name="linear"), state_map={**STATE_MAP, "todo": "Upcoming"})
+    issue = env.adapter.add_issue("40K-73", "Gated root", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""), status="todo",
+    )
+    child = env.kanban.add_card("Waiting child", status="todo")
+    env.kanban.link_tasks(root, child)
+
+    assert env.engine.push_outbound() == 1
+    assert env.calls("move_issue") == [("move_issue", "40K-73", "Upcoming")]
+
+
+def test_root_blocked_state_is_not_overridden_by_running_descendant():
+    env = Env(
+        adapter=FakeAdapter(name="linear"),
+        state_map={**STATE_MAP, "blocked": "Blocked", "todo": "Upcoming"},
+    )
+    issue = env.adapter.add_issue("40K-74", "Human blocked root", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""), status="blocked",
+    )
+    child = env.kanban.add_card("Active child", status="running")
+    env.kanban.link_tasks(root, child)
+
+    assert env.engine.push_outbound() == 1
+    assert env.calls("move_issue") == [("move_issue", "40K-74", "Blocked")]
+
+
+def test_descendant_completion_does_not_complete_root():
+    env = Env(adapter=FakeAdapter(name="linear"), state_map={**STATE_MAP, "todo": "Upcoming"})
+    issue = env.adapter.add_issue("40K-73", "Root still open", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""), status="todo",
+    )
+    child = env.kanban.add_card("Finished child", status="done")
+    env.kanban.link_tasks(root, child)
+
+    assert env.engine.push_outbound() == 1
+    assert env.calls("move_issue") == [("move_issue", "40K-73", "Upcoming")]
+
+
+def test_descendant_graph_cycle_is_bounded_and_reuses_show_results():
+    env = Env(adapter=FakeAdapter(name="linear"), state_map={**STATE_MAP, "todo": "Upcoming"})
+    issue = env.adapter.add_issue("40K-73", "Cyclic root", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""), status="todo",
+    )
+    child = env.kanban.add_card("Child", status="ready")
+    env.kanban.link_tasks(root, child)
+    env.kanban.link_tasks(child, root)
+
+    assert env.engine.push_outbound() == 1
+
+    shows = env.kanban_calls("show_card")
+    assert shows == [("show_card", root), ("show_card", child)]
+    assert env.calls("move_issue") == [("move_issue", "40K-73", "Upcoming")]
+
+
+def test_descendant_graph_limit_fails_closed_without_unbounded_show_calls():
+    env = Env(adapter=FakeAdapter(name="linear"), state_map={**STATE_MAP, "todo": "Upcoming"})
+    issue = env.adapter.add_issue("40K-73", "Large root", state="Backlog")
+    root = env.kanban.add_card(
+        card_title(issue.key, issue.title), card_body("linear", issue.key, issue.url, ""), status="todo",
+    )
+    for index in range(MAX_DESCENDANT_CARDS + 1):
+        child = env.kanban.add_card(f"Waiting child {index}", status="todo")
+        env.kanban.link_tasks(root, child)
+
+    assert env.engine.push_outbound() == 0
+
+    assert len(env.kanban_calls("show_card")) <= MAX_DESCENDANT_CARDS + 1
+    assert env.calls("move_issue") == []
+    assert env.state.link("linear:40K-73")["last_error"] == (
+        f"descendant graph exceeds {MAX_DESCENDANT_CARDS} cards"
+    )
 
 
 def test_inbound_skips_closed_issues():
